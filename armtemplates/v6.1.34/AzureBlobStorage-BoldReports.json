@@ -155,7 +155,7 @@
           "properties": {
             "IdP:AzureBlobStorageAccountName": "[toLower(parameters('storageAccountName'))]",
             "IdP:AzureBlobServiceEndpoint": "[concat('https://',toLower(parameters('storageAccountName')), '.blob.core.windows.net/')]",
-            "IdP:AzureBlobStorageAccessKey": "[listKeys(resourceId('Microsoft.Storage/storageAccounts', toLower(parameters('storageAccountName'))), providers('Microsoft.Storage', 'storageAccounts').apiVersions[0]).keys[0].value]",
+            "IdP:AzureBlobStorageAccessKey": "[listKeys(resourceId('Microsoft.Storage/storageAccounts', toLower(parameters('storageAccountName'))), '2023-01-01').keys[0].value]",
             "IdP:AzureBlobContainerName": "boldreportscontainer",
             "IdP:AzureBlobConnectionType": "https",
             "IdP:AzureBlobStorageUri": "[concat('https://',toLower(parameters('storageAccountName')), '.blob.core.windows.net/')]",
@@ -174,13 +174,17 @@
       "name": "[toLower(parameters('storageAccountName'))]",
       "type": "Microsoft.Storage/storageAccounts",
       "location": "[resourceGroup().location]",
-      "apiVersion": "2015-06-15",
+      "apiVersion": "2023-01-01",
+      "kind": "StorageV2",
+      "sku": {
+        "name": "[parameters('storageAccountType')]"
+      },
       "dependsOn": [],
       "tags": {
         "displayName": "storageaccount"
       },
       "properties": {
-        "accountType": "[parameters('storageAccountType')]"
+        "minimumTlsVersion": "TLS1_2"
       }
     }
   ]
