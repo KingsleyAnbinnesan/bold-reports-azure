@@ -1,0 +1,82 @@
+services:
+  boldbi:
+   container_name: boldbi
+   image: syncfusion/dev-boldreports-docker:16.1.14_12162026_105431-buildx_patch_azure # facing same issue syncfusion/boldreports:15.1.10
+   restart: always
+   ports:
+     - 80:80
+   environment:
+     # Required
+     #- BOLD_SERVICES_UNLOCK_KEY=<BOLD_SERVICES_UNLOCK_KEY> # Set the unlock key value from the unlock_key.lic file, which can be obtained from the accounts page(https://www.boldreports.com/account).
+     # Optional: Default values are fine for evaluation purposes.
+     - BOLD_SERVICES_DB_TYPE=postgresql                    # Preconfigured PostgreSQL database details that are deployed along with this deployment.
+     - BOLD_SERVICES_DB_HOST=pgdb
+     - BOLD_SERVICES_POSTGRESQL_MAINTENANCE_DB=postgres
+     - BOLD_SERVICES_DB_USER=postgres
+     - BOLD_SERVICES_DB_PASSWORD=Admin@123
+     - BOLD_SERVICES_USER_EMAIL=demo@boldreports.com       # Set the site admin user Mail ID.
+     - BOLD_SERVICES_USER_PASSWORD=Admin@123               # Set the site admin user password.
+   # - OPTIONAL_LIBS=mysql,oracle,postgresql,snowflake,googlebigquery,mongodb     ## Uncomment this line, if you want to use the client libraries.
+
+     # Storage: keep ONE storage block active (Azure Blob, S3 or OCI) and comment out the other two.
+
+     # 1. Azure Blob storage (STORAGETYPE=1) - active
+     - BOLD_SERVICES_AZUREBLOB_ACCESSKEY=<azure-blob-access-key>
+     - BOLD_SERVICES_AZUREBLOB_ACCOUNT_NAME=storageboldresportstest
+     - BOLD_SERVICES_AZUREBLOB_CONNECTION_TYPE=https
+     - BOLD_SERVICES_AZUREBLOB_STORAGE_URI=storageboldresportstest.blob.core.windows.net
+     - BOLD_SERVICES_STORAGETYPE=1
+     - BOLD_SERVICES_AZUREBLOB_CONTAINER_NAME=<containername>
+
+     # 2. Amazon S3 storage (STORAGETYPE=3) - comment out blocks 1 and 3 and uncomment this block to use S3
+     #- BOLD_SERVICES_AWS_ACCESS_KEY_ID=<aws-access-key-id>
+     #- BOLD_SERVICES_AWS_SECRET_ACCESS_KEY=<aws-secret-access-key>
+     #- BOLD_SERVICES_AMAZON_BUCKET_NAME=boldreports-release-test
+     #- BOLD_SERVICES_AWS_REGION=us-east-1
+     #- BOLD_SERVICES_STORAGETYPE=3
+     #- BOLD_SERVICES_AMAZON_ROOTFOLDER_NAME=<any-value>
+
+     # 3. Oracle Cloud Infrastructure (OCI) storage (STORAGETYPE=4) - comment out blocks 1 and 2 and uncomment this block to use OCI
+     #- BOLD_SERVICES_OCI_ACCESS_KEY=<oci-access-key>
+     #- BOLD_SERVICES_OCI_SECRET_KEY=<oci-secret-key>
+     #- BOLD_SERVICES_OCI_NAME_SPACE=<oci-namespace>
+     #- BOLD_SERVICES_OCI_BUCKET_NAME=bold-bi-reports-bucket
+     #- BOLD_SERVICES_OCI_REGION=us-ashburn-1
+     #- BOLD_SERVICES_STORAGETYPE=4
+     #- BOLD_SERVICES_OCI_ROOTFOLDER_NAME=<Employee-ID><any-value>
+
+     #- APP_URL=<update-your-app-url>
+   networks:
+     - boldbi
+
+  pgdb:
+    image: postgres:17
+    restart: always
+    environment:
+      POSTGRES_PASSWORD: Admin@123
+    volumes:
+      - db_data:/var/lib/postgresql/data/
+    networks:
+      - boldbi
+      
+  pgadmin:
+    container_name: pgadmin
+    image: dpage/pgadmin4
+    restart: always
+    ports:
+      - "8081:80"
+    environment:
+      - PGADMIN_LISTEN_ADDRESS=0.0.0.0
+      - PGADMIN_DEFAULT_EMAIL=demo@boldbi.com
+      - PGADMIN_DEFAULT_PASSWORD=Admin@123
+      # Auto-register the pgdb connection
+      - PGADMIN_CONFIG_SERVER_MODE=True
+    networks:
+      - boldbi
+    tty: true
+
+networks:
+  boldbi:
+
+volumes:
+  db_data:
