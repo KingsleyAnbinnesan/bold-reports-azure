@@ -1,0 +1,535 @@
+trigger: none
+
+variables:
+  AZ_SERVICE_CONNECTION: bold-bi-buildx-services-connection
+  ARM_RG: bold-bi-reports-buildx
+  ARM_IMAGE_ID: /subscriptions/80e2133e-f876-4916-806d-cd252db82d0d/resourceGroups/bold-bi-reports-buildx/providers/Microsoft.Compute/galleries/bold_bi_reports_buildx_image_gallery/images/bold_bi_reports_buildx_arm64_image/versions/1.0.0
+  ARM_VM_SIZE: Standard_D2ps_v6
+  ARM_VM_NAME: boldbi-arm-$(Build.BuildId)
+  BUILDER_NAME: boldbi-builder-$(Build.BuildId)
+  ARM_VNET: bold-bi-reports-buildx
+  ARM_SUBNET: bold-bi-reports-buildx-subnet
+  CLOUD_BUILDER_ENDPOINT: syncfusion/boldbi-cloud
+
+parameters:
+  - name: imageTag
+    displayName: Docker Image Tag
+    type: string
+    default: latest
+  - name: boldbiPackage
+    displayName: BoldBI Package URL
+    type: string
+    default: ""
+  - name: environment
+    displayName: Environment
+    type: string
+    default: dev
+    values: [dev, production]
+  - name: buildType
+    displayName: Build Type
+    type: string
+    default: selfhost
+    values: [cloud, selfhost]
+  - name: agentType
+    displayName: 'Agent Type [microsoft = cloud build only]'
+    type: string
+    default: selfhost
+    values:
+      - selfhost
+      - microsoft
+  - name: buildTarget
+    displayName: 'Build Target [multiarch = amd64+arm64+manifest]'
+    type: string
+    default: multiarch
+    values:
+      - multiarch
+      - amd64
+      - arm64
+  - name: github_branch
+    displayName: BoldBI CI BranchName
+    type: string
+    default: development
+  - name: All
+    displayName: Build All Images
+    type: boolean
+    default: false
+  - name: id_web
+    displayName: Build id_web (Identity)
+    type: boolean
+    default: false
+  - name: id_api
+    displayName: Build id_api
+    type: boolean
+    default: false
+  - name: id_ums
+    displayName: Build id_ums
+    type: boolean
+    default: false
+  - name: bi_designer
+    displayName: Build BI Designer
+    type: boolean
+    default: false
+  - name: bi_web
+    displayName: Build BI Web
+    type: boolean
+    default: false
+  - name: bi_api
+    displayName: Build BI API
+    type: boolean
+    default: false
+  - name: bi_jobs
+    displayName: Build BI Jobs
+    type: boolean
+    default: false
+  - name: bold_etl
+    displayName: Build Bold ETL
+    type: boolean
+    default: false
+  - name: bold_ai
+    displayName: Build Bold AI
+    type: boolean
+    default: false
+  - name: bold_mcp
+    displayName: Build Bold MCP
+    type: boolean
+    default: false
+
+stages:
+- stage: Build
+  jobs:
+  - job: DockerBuild
+    displayName: Build Docker Images
+    timeoutInMinutes: 240
+    workspace:
+      clean: all
+    pool:
+      ${{ if eq(parameters.agentType, 'microsoft') }}:
+        vmImage: ubuntu-latest
+      ${{ else }}:
+        name: bold-bi-buildx-amd64-vmss-agnet-pool
+
+    steps:
+    - checkout: none
+
+    #################################################
+    # Parameter Validation
+    #################################################
+    - ${{ if and(eq(parameters.buildType, 'selfhost'), eq(parameters.agentType, 'microsoft')) }}:
+      - bash: |
+          echo "##[error]Invalid combination: Build Type 'selfhost' cannot run on a Microsoft-hosted agent. Use Agent Type 'selfhost', or change Build Type to 'cloud'."
+          exit 1
+        displayName: Validate Build Type / Agent Type
+
+    - bash: |
+        TAG="${{ parameters.imageTag }}"
+        if [[ ! "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]]; then
+          echo "##[error]Invalid Docker image tag: $TAG"
+          exit 1
+        fi
+        echo "Image tag validation successful"
+      displayName: Validate image tag
+
+    - bash: |
+        if [ "${{ parameters.environment }}" = "dev" ]; then
+          REPO="syncfusion/dev-bold"
+        else
+          REPO="syncfusion/bold"
+        fi
+        echo "##vso[task.setvariable variable=REPOSITORY]$REPO"
+      displayName: Set Docker Repository
+
+    #################################################
+    # Install tools on Microsoft-hosted agent
+    #################################################
+    - ${{ if eq(parameters.agentType, 'microsoft') }}:
+      - bash: |
+          set -e
+          sudo apt-get update -y
+          sudo apt-get install -y unzip jq wget curl netcat-openbsd ca-certificates
+
+          if ! command -v docker >/dev/null 2>&1; then
+            curl -fsSL https://get.docker.com | sudo sh
+          fi
+          sudo chmod 666 /var/run/docker.sock
+
+          ARCH=amd64
+          BUILDX_URL=$(curl -fsS https://raw.githubusercontent.com/docker/actions-toolkit/main/.github/buildx-lab-releases.json | jq -r ".latest.assets[] | select(endswith(\"linux-$ARCH\"))")
+          if [ -z "$BUILDX_URL" ]; then
+            echo "##[error]Unable to resolve buildx download URL"
+            exit 1
+          fi
+          mkdir -p ~/.docker/cli-plugins/
+          curl -fsSL --output ~/.docker/cli-plugins/docker-buildx "$BUILDX_URL"
+          chmod a+x ~/.docker/cli-plugins/docker-buildx
+
+          docker version
+          docker buildx version
+        displayName: Install Docker, Buildx and required tools (Microsoft agent)
+
+    #################################################
+    # Create ARM64 VM (selfhost only; skipped if amd64 only)
+    #################################################
+    - ${{ if and(eq(parameters.buildType, 'selfhost'), ne(parameters.buildTarget, 'amd64')) }}:
+      - task: AzureCLI@2
+        displayName: Create ARM64 VM
+        inputs:
+          azureSubscription: $(AZ_SERVICE_CONNECTION)
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: |
+            set -eo pipefail
+
+            az vm create \
+              --resource-group "$(ARM_RG)" \
+              --location centralindia \
+              --name "$(ARM_VM_NAME)" \
+              --image "$(ARM_IMAGE_ID)" \
+              --size "$(ARM_VM_SIZE)" \
+              --security-type TrustedLaunch \
+              --enable-secure-boot true \
+              --enable-vtpm true \
+              --vnet-name "$(ARM_VNET)" \
+              --subnet "$(ARM_SUBNET)" \
+              --nsg "" \
+              --public-ip-address "" \
+              --admin-username azureuser \
+              --authentication-type password \
+              --admin-password "$ARM_ADMIN_PASSWORD" \
+              --nic-delete-option Delete \
+              --os-disk-delete-option Delete \
+              --tags pipelineBuildId=$(Build.BuildId)
+
+            ARM64_IP=$(az vm show -d -g "$(ARM_RG)" -n "$(ARM_VM_NAME)" --query privateIps -o tsv)
+            if [ -z "$ARM64_IP" ]; then
+              echo "ARM64 IP not found"
+              exit 1
+            fi
+            echo "##vso[task.setvariable variable=arm64_vm_private_ip]$ARM64_IP"
+        env:
+          ARM_ADMIN_PASSWORD: $(ARM_ADMIN_PASSWORD)
+
+    #################################################
+    # Checkout + prepare application and Dockerfiles
+    #################################################
+    - task: Syncfusion Gitea Checkout@1
+      inputs:
+        giteaUrl: 'https://gitea.syncfusion.com/bold-bi/boldbi-ci'
+        branch: '${{ parameters.github_branch }}'
+      displayName: 'Checkout boldbi-ci'
+
+    - script: |
+        ls -la
+        mkdir -p boldbi-ci
+        shopt -s extglob
+        cp -r !(boldbi-ci) boldbi-ci/
+      displayName: 'Organize files into boldbi-ci'
+
+    - task: Bash@3
+      displayName: 'Prepare Application and Dockerfiles'
+      inputs:
+        targetType: 'inline'
+        script: |
+          sudo wget "${{ parameters.boldbiPackage }}"
+          sudo apt-get install -y unzip
+          sudo unzip BoldBI*.zip
+          WORK_DIR="$(System.DefaultWorkingDirectory)"
+          if [ -d "$WORK_DIR/BoldBIServer-Linux" ]; then
+              TARGET_DIR="$WORK_DIR/BoldBIServer-Linux"
+          elif [ -d "$WORK_DIR/BoldBIEnterpriseEdition-Linux" ]; then
+              TARGET_DIR="$WORK_DIR/BoldBIEnterpriseEdition-Linux"
+          else
+              echo "##[error]Extracted package folder not found."
+              exit 1
+          fi
+          echo "Detected Target Directory: $TARGET_DIR"
+          echo "##vso[task.setvariable variable=extractPath]$TARGET_DIR"
+
+          sudo rm -f BoldBI*.zip
+
+          K8S="$WORK_DIR/boldbi-ci/installscripts/jenkins-ci/kubernetes"
+
+          sudo mkdir -p $TARGET_DIR/application/idp/web/appdatafiles
+          sudo mkdir -p $TARGET_DIR/application/idp/api/appdatafiles
+          sudo mkdir -p $TARGET_DIR/application/idp/ums/appdatafiles
+
+          for d in web api ums; do
+            sudo cp -r $TARGET_DIR/application/utilities/installutils \
+                       $TARGET_DIR/application/idp/$d/appdatafiles/installutils
+          done
+
+          sudo cp -r $K8S/shell_scripts/id_web/*   $TARGET_DIR/application/idp/web/
+          sudo cp -r $K8S/shell_scripts/id_ums/*   $TARGET_DIR/application/idp/ums/
+          sudo cp -r $K8S/shell_scripts/id_api/*   $TARGET_DIR/application/idp/api/
+          sudo cp -r $K8S/shell_scripts/designer/* $TARGET_DIR/application/bi/dataservice/
+          sudo cp -r $K8S/shell_scripts/bi_api/*   $TARGET_DIR/application/bi/api/
+          sudo cp -r $K8S/shell_scripts/bi_jobs/*  $TARGET_DIR/application/bi/jobs/
+          sudo cp -r $K8S/shell_scripts/bi_web/*   $TARGET_DIR/application/bi/web/
+          sudo cp -r $K8S/shell_scripts/bold_ai/*  $TARGET_DIR/application/ai/aiservice/
+          sudo cp -r $K8S/shell_scripts/bold_mcp/* $TARGET_DIR/application/ai/mcpservice/
+          sudo cp -r $K8S/shell_scripts/bold_etl/* $TARGET_DIR/application/etl/etlservice/
+          sudo cp $TARGET_DIR/application/app_data/configuration/product.json $TARGET_DIR/application/idp/api/
+          sudo cp $TARGET_DIR/application/app_data/configuration/product.json $TARGET_DIR/application/idp/ums/
+
+          sudo cp -r $TARGET_DIR/application/app_data/* \
+                     $TARGET_DIR/application/idp/web/appdatafiles/installutils/app_data/
+
+          sudo unzip -o $TARGET_DIR/clientlibrary/clientlibrary.zip \
+                     -d $TARGET_DIR/application/bi/dataservice/optional-libs
+
+          sudo ls $TARGET_DIR/application/bi/dataservice/puppeteer/Chrome || true
+
+          destDir="$TARGET_DIR/"
+          ubuntuDir="$K8S/dockerfiles/debian/"
+          arm64Dir="$K8S/dockerfiles/debian-arm64/"
+          manifestDir="$K8S/dockerfiles/manifest/"
+
+          for txtFile in "$arm64Dir"*.txt; do
+            [ -f "$txtFile" ] || continue
+            imageName=$(basename "$txtFile" | sed 's/^[^-]*-//' | sed 's/\.txt$//')
+            sudo cp "$txtFile" "$destDir/${imageName}.Dockerfile"
+            sudo cp "$txtFile" "$destDir/${imageName}-arm64.Dockerfile" || true
+          done
+          for txtFile in "$ubuntuDir"*.txt; do
+            [ -f "$txtFile" ] || continue
+            imageName=$(basename "$txtFile" | sed 's/^[^-]*-//' | sed 's/\.txt$//')
+            sudo cp "$txtFile" "$destDir/${imageName}-amd64.Dockerfile"
+          done
+          for txtFile in "$manifestDir"*.txt; do
+            [ -f "$txtFile" ] || continue
+            imageName=$(basename "$txtFile" | sed 's/^[^-]*-//' | sed 's/\.txt$//')
+            sudo cp "$txtFile" "$destDir/${imageName}-manifest.Dockerfile"
+          done
+
+          sudo ls -la "$destDir"/*.Dockerfile
+
+    - bash: |
+        echo "$(DOCKER_PASSWORD)" | docker login \
+          -u "$(DOCKER_USERNAME)" \
+          --password-stdin
+      displayName: Docker Login
+
+    #################################################
+    # Builder setup
+    #################################################
+    - ${{ if and(eq(parameters.buildType, 'selfhost'), ne(parameters.buildTarget, 'amd64')) }}:
+      - bash: |
+          echo "Waiting for ARM64 BuildKit..."
+          for i in {1..60}; do
+            if nc -z $(arm64_vm_private_ip) 1234; then
+              echo "BuildKit reachable"
+              exit 0
+            fi
+            echo "Waiting BuildKit ($i/60)..."
+            sleep 10
+          done
+          echo "BuildKit not reachable"
+          exit 1
+        displayName: Wait For ARM64 BuildKit
+
+    - ${{ if eq(parameters.buildType, 'selfhost') }}:
+      - bash: |
+          set -e
+          TARGET="${{ parameters.buildTarget }}"
+          docker buildx rm "$(BUILDER_NAME)" 2>/dev/null || true
+
+          FIRST=true
+          if [ "$TARGET" != "arm64" ]; then
+            docker buildx create \
+              --name "$(BUILDER_NAME)" \
+              --driver remote \
+              --platform linux/amd64 \
+              tcp://127.0.0.1:1234
+            FIRST=false
+          fi
+
+          if [ "$TARGET" != "amd64" ]; then
+            APPEND=()
+            [ "$FIRST" = "false" ] && APPEND=(--append)
+            docker buildx create \
+              "${APPEND[@]}" \
+              --name "$(BUILDER_NAME)" \
+              --driver remote \
+              --platform linux/arm64 \
+              tcp://$(arm64_vm_private_ip):1234
+          fi
+
+          docker buildx use "$(BUILDER_NAME)"
+          docker buildx inspect --bootstrap
+        displayName: Initialize selfhost Buildx Builder
+
+    - ${{ if eq(parameters.buildType, 'cloud') }}:
+      - bash: |
+          set -e
+          docker buildx rm "$(BUILDER_NAME)" 2>/dev/null || true
+          docker buildx create --name "$(BUILDER_NAME)" --driver cloud "$(CLOUD_BUILDER_ENDPOINT)" --use
+          docker buildx use "$(BUILDER_NAME)"
+          docker buildx inspect --bootstrap
+        displayName: Initialize cloud Buildx Builder
+
+    #################################################
+    # Build selected images
+    #################################################
+    - bash: |
+        set -e
+        cd "$(extractPath)"
+        R="$(REPOSITORY)"
+        T="${{ parameters.imageTag }}"
+        ALL="${{ parameters.All }}"
+        TARGET="${{ parameters.buildTarget }}"
+        BUILDER="$(BUILDER_NAME)"
+
+        echo "Available Dockerfiles in $(extractPath):"
+        ls -1 *.Dockerfile || true
+
+        build_push() {
+          local platform="$1" file="$2" image="$3"
+          echo "=== Building $image [$platform] using $file ==="
+          docker buildx build \
+            --builder "$BUILDER" \
+            --platform "$platform" \
+            --push \
+            -t "$image" \
+            -f "$file" .
+        }
+
+        require_file() {
+          [ -f "$1" ] || { echo "##[error]Required Dockerfile not found: $1"; exit 1; }
+        }
+
+        # build <flag> <image_name> <base_prefix>
+        # base_prefix matches the copied dockerfile name e.g. "identity" for identity-manifest.Dockerfile
+        build() {
+          local flag="$1"
+          local imgName="$2"
+          local base="$3"
+
+          if [ "$ALL" != "True" ] && [ "$flag" != "True" ]; then
+            return 0
+          fi
+
+          local fullImage="${imgName}:${T}"
+          local F_MANIFEST="${base}-manifest.Dockerfile"
+          local F_AMD="${base}-amd64.Dockerfile"
+          
+          # ARM64 Dockerfile resolution (check base-arm64.Dockerfile then base.Dockerfile)
+          local F_ARM=""
+          if [ -f "${base}-arm64.Dockerfile" ]; then
+            F_ARM="${base}-arm64.Dockerfile"
+          elif [ -f "${base}.Dockerfile" ]; then
+            F_ARM="${base}.Dockerfile"
+          fi
+
+          case "$TARGET" in
+            amd64)
+              require_file "$F_AMD"
+              build_push linux/amd64 "$F_AMD" "${fullImage}_amd64"
+              ;;
+            arm64)
+              if [ -z "$F_ARM" ]; then
+                echo "##[error]Required ARM64 Dockerfile not found for ${base}"
+                exit 1
+              fi
+              build_push linux/arm64 "$F_ARM" "${fullImage}_arm64"
+              ;;
+            multiarch)
+              if [ -f "$F_MANIFEST" ]; then
+                echo "$F_MANIFEST found - executing single multi-arch build"
+                build_push linux/amd64,linux/arm64 "$F_MANIFEST" "$fullImage"
+              else
+                echo "$F_MANIFEST NOT found - building per-arch images and creating manifest"
+                require_file "$F_AMD"
+                if [ -z "$F_ARM" ]; then
+                  echo "##[error]Required ARM64 Dockerfile not found for ${base}"
+                  exit 1
+                fi
+                build_push linux/amd64 "$F_AMD" "${fullImage}_amd64"
+                build_push linux/arm64 "$F_ARM" "${fullImage}_arm64"
+                docker buildx imagetools create -t "$fullImage" "${fullImage}_amd64" "${fullImage}_arm64"
+                echo "Manifest created: $fullImage"
+              fi
+              ;;
+          esac
+        }
+
+        build "${{ parameters.id_web }}"      "${R}-identity"       "identity"
+        build "${{ parameters.id_api }}"      "${R}-identity-api"   "identity-api"
+        build "${{ parameters.id_ums }}"      "${R}-ums"            "ums"
+        build "${{ parameters.bi_web }}"      "${R}bi-server"       "server"
+        build "${{ parameters.bi_api }}"      "${R}bi-server-api"   "server-api"
+        build "${{ parameters.bi_jobs }}"     "${R}bi-server-jobs"  "server-jobs"
+        build "${{ parameters.bi_designer }}" "${R}bi-designer"     "designer"
+        build "${{ parameters.bold_etl }}"    "${R}-etl"            "etl"
+        build "${{ parameters.bold_ai }}"     "${R}-ai"             "ai"
+        build "${{ parameters.bold_mcp }}"    "${R}bi-mcp-server"   "mcp"
+
+      displayName: Build and Push Images
+
+    #################################################
+    # Verify Images
+    #################################################
+    - bash: |
+        TAG="${{ parameters.imageTag }}"
+        R="$(REPOSITORY)"
+        TARGET="${{ parameters.buildTarget }}"
+
+        inspect_has() {
+          local image="$1"; shift
+          local out
+          out=$(docker buildx imagetools inspect "$image") || { echo "Cannot inspect $image"; exit 1; }
+          for arch in "$@"; do
+            echo "$out" | grep -q "linux/$arch" || { echo "Missing $arch in $image"; exit 1; }
+          done
+          echo "OK ($*): $image"
+        }
+
+        check() {
+          local flag="$1"
+          local baseName="$2"
+          if [ "${{ parameters.All }}" != "True" ] && [ "$flag" != "True" ]; then
+            return 0
+          fi
+
+          case "$TARGET" in
+            multiarch) inspect_has "${baseName}:${TAG}" amd64 arm64 ;;
+            amd64)     inspect_has "${baseName}:${TAG}_amd64" amd64 ;;
+            arm64)     inspect_has "${baseName}:${TAG}_arm64" arm64 ;;
+          esac
+        }
+
+        check "${{ parameters.id_web }}"      "${R}-identity"
+        check "${{ parameters.id_api }}"      "${R}-identity-api"
+        check "${{ parameters.id_ums }}"      "${R}-ums"
+        check "${{ parameters.bi_web }}"      "${R}bi-server"
+        check "${{ parameters.bi_api }}"      "${R}bi-server-api"
+        check "${{ parameters.bi_jobs }}"     "${R}bi-server-jobs"
+        check "${{ parameters.bi_designer }}" "${R}bi-designer"
+        check "${{ parameters.bold_etl }}"    "${R}-etl"
+        check "${{ parameters.bold_ai }}"     "${R}-ai"
+        check "${{ parameters.bold_mcp }}"    "${R}bi-mcp-server"
+
+      displayName: Verify Images
+
+    #################################################
+    # Cleanup (always)
+    #################################################
+    - bash: |
+        docker buildx rm "$(BUILDER_NAME)" || true
+        docker system prune -af || true
+      displayName: Cleanup Docker
+      condition: always()
+
+    - ${{ if and(eq(parameters.buildType, 'selfhost'), ne(parameters.buildTarget, 'amd64')) }}:
+      - task: AzureCLI@2
+        displayName: Delete ARM64 VM
+        condition: always()
+        inputs:
+          azureSubscription: $(AZ_SERVICE_CONNECTION)
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: |
+            az vm delete \
+              -g "$(ARM_RG)" \
+              -n "$(ARM_VM_NAME)" \
+              --yes \
+              --force-deletion true || true
+            echo "Deleted $(ARM_VM_NAME)"
